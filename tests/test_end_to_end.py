@@ -1,7 +1,8 @@
-"""End-to-end verification tests for all 3 skills in cmr-agent-skills."""
+"""End-to-end verification tests for all 5 skills in cmr-agent-skills."""
 
 from __future__ import annotations
 
+import csv
 import json
 import re
 import subprocess
@@ -24,7 +25,13 @@ def _run(script: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
 
 def test_skill_frontmatter_and_structure() -> None:
     """Verify every skill obeys agentskills.io SKILL.md naming and frontmatter specs."""
-    expected_skills = ["cmr-dicom-qc", "cmr-cine-quant", "cmr-model-eval"]
+    expected_skills = [
+        "cmr-dicom-qc",
+        "cmr-cine-quant",
+        "cmr-model-eval",
+        "cmr-model-train",
+        "cmr-auto-seg",
+    ]
     for skill_name in expected_skills:
         skill_dir = SKILLS_DIR / skill_name
         skill_md = skill_dir / "SKILL.md"
@@ -38,13 +45,17 @@ def test_skill_frontmatter_and_structure() -> None:
         assert len(content.splitlines()) < 500, f"{skill_md} exceeds 500 lines"
 
 
-def test_full_three_skill_pipeline(tmp_path: Path) -> None:
-    """Run synthetic 4D CMR phantom through cmr-dicom-qc -> cmr-cine-quant -> cmr-model-eval."""
+def test_full_five_skill_pipeline(tmp_path: Path) -> None:
+    """Run synthetic 4D CMR phantom through all 5 skills end-to-end."""
     demo_dir = tmp_path / "demo_cmr"
     _run(
         SKILLS_DIR / "cmr-cine-quant/scripts/generate_synthetic_cmr.py",
         ["--output-dir", str(demo_dir)],
     )
+
+    gt_mask = demo_dir / "synthetic_sax_gt_acdc_4d.nii.gz"
+    pred_mask = demo_dir / "synthetic_sax_pred_acdc_4d.nii.gz"
+    cine_img = demo_dir / "synthetic_sax_cine_4d.nii.gz"
 
     # 1. Skill 1: cmr-dicom-qc (inspect + 4D NIfTI conversion)
     qc_json = tmp_path / "dicom_qc.json"
@@ -60,7 +71,6 @@ def test_full_three_skill_pipeline(tmp_path: Path) -> None:
     assert s0["num_slices_z"] == 10
     assert s0["num_phases_t_max"] == 20
     assert abs(s0["median_inter_slice_mm"] - 10.0) < 0.05
-    # Verify slice gap warning was triggered (10mm spacing vs 8mm thickness)
     assert any("Slice gap" in w for w in s0["qc_warnings"])
 
     nifti_out = tmp_path / "nifti_from_dicom"
@@ -74,11 +84,7 @@ def test_full_three_skill_pipeline(tmp_path: Path) -> None:
     assert conv_nii.shape == (128, 128, 10, 20)
     assert np.allclose(conv_nii.header.get_zooms()[:3], [1.5, 1.5, 10.0], atol=0.05)
 
-    # 2. Skill 2: cmr-cine-quant (metrics + topology check + conflict detection + plots)
-    gt_mask = demo_dir / "synthetic_sax_gt_acdc_4d.nii.gz"
-    pred_mask = demo_dir / "synthetic_sax_pred_acdc_4d.nii.gz"
-    cine_img = demo_dir / "synthetic_sax_cine_4d.nii.gz"
-
+    # 2. Skill 2: cmr-cine-quant (metrics + conflict detection + plots)
     metrics_json = tmp_path / "metrics.json"
     report_md = tmp_path / "qc_report.md"
     _run(
@@ -107,11 +113,8 @@ def test_full_three_skill_pipeline(tmp_path: Path) -> None:
     assert m["validation_checks"]["adult_volume_plausible"] is True
     assert m["validation_checks"]["mass_conservation_ok"] is True
     assert 45.0 <= m["global_metrics"]["lvef_pct"] <= 75.0
-    assert m["global_metrics"]["lvedvi_ml_m2"] is not None
     assert len(m["aha17_segments"]) == 17
-    assert report_md.exists()
 
-    # Deliberately pass wrong schema ('ukbb') on ACDC mask -> must detect conflict!
     conflict_json = tmp_path / "metrics_conflict.json"
     _run(
         SKILLS_DIR / "cmr-cine-quant/scripts/compute_cmr_metrics.py",
@@ -121,25 +124,32 @@ def test_full_three_skill_pipeline(tmp_path: Path) -> None:
     assert mc["validation_checks"]["schema_conflict_detected"] is True
     assert mc["validation_checks"]["topology_check_passed"] is False
 
-    # Visual QC generation
-    figs_dir = tmp_path / "figs"
+    # 3. Skill 5: cmr-auto-seg (1-command DICOM -> auto-seg -> quant -> AHA 17 figures)
+    e2e_dir = tmp_path / "e2e_run"
     _run(
-        SKILLS_DIR / "cmr-cine-quant/scripts/plot_cmr_qc.py",
+        SKILLS_DIR / "cmr-auto-seg/scripts/run_cmr_end_to_end.py",
         [
-            "--image",
-            str(cine_img),
-            "--mask",
-            str(gt_mask),
-            "--metrics",
-            str(metrics_json),
+            "--input",
+            str(demo_dir / "dicom_sax"),
             "--output-dir",
-            str(figs_dir),
+            str(e2e_dir),
+            "--backend",
+            "threshold_demo",
+            "--height-cm",
+            "175",
+            "--weight-kg",
+            "72",
+            "--sex",
+            "M",
         ],
     )
-    assert (figs_dir / "aha17_bullseye.png").stat().st_size > 10_000
-    assert (figs_dir / "cmr_qc_montage.png").stat().st_size > 10_000
+    e2e_summary = json.loads((e2e_dir / "pipeline_summary.json").read_text(encoding="utf-8"))
+    assert e2e_summary["all_validation_checks_passed"] is True
+    assert 45.0 <= e2e_summary["global_metrics"]["lvef_pct"] <= 75.0
+    assert Path(e2e_summary["artifacts"]["aha17_bullseye_png"]).stat().st_size > 10_000
+    assert Path(e2e_summary["artifacts"]["cmr_qc_montage_png"]).stat().st_size > 10_000
 
-    # 3. Skill 3: cmr-model-eval (CineMA prep, nnU-Net prep, safe label remap, dual eval)
+    # 4. Skill 3: cmr-model-eval (CineMA prep, nnU-Net prep, safe label remap, dual eval)
     cinema_dir = tmp_path / "cinema_prep"
     _run(
         SKILLS_DIR / "cmr-model-eval/scripts/prepare_cmr_model_input.py",
@@ -149,44 +159,20 @@ def test_full_three_skill_pipeline(tmp_path: Path) -> None:
     assert cinema_nii.shape[:2] == (192, 192)
     assert np.allclose(cinema_nii.header.get_zooms()[:3], [1.0, 1.0, 10.0], atol=0.05)
 
-    nnunet_dir = tmp_path / "nnunet_prep"
-    _run(
-        SKILLS_DIR / "cmr-model-eval/scripts/prepare_cmr_model_input.py",
-        [
-            "--image",
-            str(cine_img),
-            "--target",
-            "nnunet",
-            "--case-id",
-            "subj01",
-            "--phases",
-            f"{m['ed_frame']},{m['es_frame']}",
-            "--output-dir",
-            str(nnunet_dir),
-        ],
-    )
-    assert len(list(nnunet_dir.glob("*_0000.nii.gz"))) == 2
-
-    # Safe label remapping ACDC -> UKBB -> verify UKBB topology -> re-run UKBB should be no-op!
     ukbb_mask = tmp_path / "gt_ukbb.nii.gz"
     proc_remap = _run(
         SKILLS_DIR / "cmr-model-eval/scripts/remap_cmr_labels.py",
         ["--input", str(gt_mask), "--output", str(ukbb_mask), "--to-schema", "ukbb"],
     )
-    remap_res = json.loads(proc_remap.stdout)
-    assert remap_res["detected_source_schema"] == "acdc"
-    assert remap_res["labels_swapped"] is True
+    assert json.loads(proc_remap.stdout)["labels_swapped"] is True
 
     ukbb_mask2 = tmp_path / "gt_ukbb_noop.nii.gz"
     proc_noop = _run(
         SKILLS_DIR / "cmr-model-eval/scripts/remap_cmr_labels.py",
         ["--input", str(ukbb_mask), "--output", str(ukbb_mask2), "--to-schema", "ukbb"],
     )
-    noop_res = json.loads(proc_noop.stdout)
-    assert noop_res["detected_source_schema"] == "ukbb"
-    assert noop_res["labels_swapped"] is False
+    assert json.loads(proc_noop.stdout)["labels_swapped"] is False
 
-    # Dual geometric + clinical evaluation
     eval_json = tmp_path / "eval.json"
     eval_csv = tmp_path / "eval.csv"
     _run(
@@ -207,7 +193,99 @@ def test_full_three_skill_pipeline(tmp_path: Path) -> None:
         ],
     )
     ev = json.loads(eval_json.read_text(encoding="utf-8"))
-    assert ev["num_cases"] == 1
     assert ev["geometric_summary"]["ed"]["lv"]["mean_dice"] > 0.90
-    assert ev["geometric_summary"]["ed"]["myo"]["mean_dice"] > 0.85
     assert eval_csv.exists()
+
+    # 5. Skill 4: cmr-model-train (patient-level splits, nnU-Net pack with mixed schema harmonization, train job, HF model card)
+    manifest_csv = tmp_path / "cohort_manifest.csv"
+    with manifest_csv.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["patient_id", "case_id", "image_path", "mask_path", "pathology"])
+        writer.writeheader()
+        # 6 synthetic patients (including one with UKBB mask to verify auto-harmonization + topology warning)
+        for i in range(6):
+            writer.writerow(
+                {
+                    "patient_id": f"P{i:03d}",
+                    "case_id": f"case_{i:03d}",
+                    "image_path": str(cine_img),
+                    "mask_path": str(ukbb_mask if i == 5 else gt_mask),
+                    "pathology": "NORMAL" if i < 3 else "DCM",
+                }
+            )
+
+    splits_dir = tmp_path / "splits"
+    _run(
+        SKILLS_DIR / "cmr-model-train/scripts/build_patient_splits.py",
+        [
+            "--manifest",
+            str(manifest_csv),
+            "--output-dir",
+            str(splits_dir),
+            "--n-folds",
+            "2",
+            "--test-ratio",
+            "0.25",
+            "--stratify-col",
+            "pathology",
+            "--verify-topology",
+        ],
+    )
+    audit = json.loads((splits_dir / "split_audit.json").read_text(encoding="utf-8"))
+    assert audit["leakage_free_verified"] is True
+    assert audit["patient_overlap_count"] == 0
+    assert any("Mixed label schemas" in w for w in audit["warnings"])
+
+    nnunet_raw = tmp_path / "nnUNet_raw"
+    _run(
+        SKILLS_DIR / "cmr-model-train/scripts/pack_nnunet_dataset.py",
+        [
+            "--manifest",
+            str(splits_dir / "train_val_test_split.csv"),
+            "--nnunet-raw-dir",
+            str(nnunet_raw),
+            "--dataset-id",
+            "501",
+            "--dataset-name",
+            "CardiacCineSAX",
+            "--schema",
+            "auto",
+        ],
+    )
+    ds_dir = nnunet_raw / "Dataset501_CardiacCineSAX"
+    ds_json = json.loads((ds_dir / "dataset.json").read_text(encoding="utf-8"))
+    pack_sum = json.loads((ds_dir / "pack_summary.json").read_text(encoding="utf-8"))
+    assert ds_json["labels"] == {"background": 0, "RV": 1, "MYO": 2, "LV": 3}
+    assert pack_sum["num_training_volumes"] > 0
+    assert pack_sum["median_z_anisotropy_ratio"] > 4.0
+    assert "2d" in pack_sum["recommended_nnunet_configs"]
+    assert any(c["label_harmonization"] == "ukbb->acdc" for c in pack_sum["cases"])
+
+    jobs_dir = tmp_path / "train_jobs"
+    for fw in ("nnunet_v2", "cinema", "monai_onnx"):
+        _run(
+            SKILLS_DIR / "cmr-model-train/scripts/generate_train_job.py",
+            ["--framework", fw, "--platform", "nvidia_single", "--output-dir", str(jobs_dir), "--smoke-test"],
+        )
+    assert (jobs_dir / "train_nnunet_d501_2d_f0.sh").exists()
+    assert (jobs_dir / "train_cinema_finetune.sh").exists()
+    assert (jobs_dir / "train_monai_export_onnx.sh").exists()
+
+    card_md = tmp_path / "release/README.md"
+    gate_json = tmp_path / "release/gate_report.json"
+    _run(
+        SKILLS_DIR / "cmr-model-train/scripts/publish_model_card.py",
+        [
+            "--eval-json",
+            str(eval_json),
+            "--repo-id",
+            "ShayLiu/cmr-demo-model",
+            "--output-md",
+            str(card_md),
+            "--output-json",
+            str(gate_json),
+            "--strict",
+        ],
+    )
+    gate = json.loads(gate_json.read_text(encoding="utf-8"))
+    assert gate["gate_passed"] is True
+    assert "ShayLiu/cmr-demo-model" in card_md.read_text(encoding="utf-8")

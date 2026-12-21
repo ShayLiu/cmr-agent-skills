@@ -1,0 +1,20 @@
+[project]
+name = "cmr-agent-skills"
+version = "0.1.0"
+description = "Open-source Agent Skills (SKILL.md) for 4D Cardiac MRI (CMR) DICOM QC, ventricular & AHA 17 quantification, and AI model benchmarking."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "nibabel>=5.0",
+    "pydicom>=2.4",
+    "matplotlib>=3.7",
+    "pandas>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]

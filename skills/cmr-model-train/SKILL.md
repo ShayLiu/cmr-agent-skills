@@ -69,7 +69,25 @@ python scripts/pack_nnunet_dataset.py \
   --schema auto
 ```
 
-### 3. Generate Reproducible Training Scripts (Local Dry-Run or Cloud GPU)
+### 3A. Train Immediately with Built-in Lightweight PyTorch 2D Residual U-Net
+For rapid experimentation on a laptop (Apple Silicon MPS / CPU) or single GPU
+without installing `nnU-Net` or `MONAI`, train our built-in `CMRResUNet2D`
+directly on the patient-level split CSV and optionally export ONNX:
+
+```bash
+python scripts/train_cmr_unet.py \
+  --manifest ./splits_out/train_val_test_split.csv \
+  --output-dir ./runs/resunet_fold0 \
+  --fold 0 \
+  --epochs 30 \
+  --crop-xy 128 \
+  --base-channels 16
+```
+
+The saved `best_cmr_unet.pt` checkpoint plugs directly into
+`cmr-auto-seg --backend pytorch --checkpoint best_cmr_unet.pt`.
+
+### 3B. Generate Reproducible Cloud GPU Training Scripts (`nnU-Net v2` / `CineMA`)
 Generate ready-to-execute training scripts tailored to your target framework
 (`nnunet_v2`, `cinema`, or `monai_onnx`) and compute environment (`local_mps`,
 `nvidia_single`, `autodl`, or `slurm`):

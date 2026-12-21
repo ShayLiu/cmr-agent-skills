@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Pluggable Cardiac MRI (CMR) segmentation inference CLI supporting:
+- pytorch: Native PyTorch 2D Residual U-Net checkpoint trained via cmr-model-train/scripts/train_cmr_unet.py
 - nnunet_acdc: Official MIC-DKFZ/nnUNet_acdc Hugging Face Hub weights via nnUNetv2_hub
 - cinema: mathpluscode/CineMA Hugging Face foundation model weights
 - onnx: Lightweight ONNX Runtime inference for CPU / Apple Silicon deployment
@@ -94,6 +95,51 @@ def _run_threshold_demo(img_4d: np.ndarray) -> np.ndarray:
     return mask_4d
 
 
+def _run_pytorch_backend(img_4d: np.ndarray, checkpoint_path: Path) -> np.ndarray:
+    """Run slice-wise PyTorch CMRResUNet2D inference from a saved `.pt` checkpoint."""
+    if importlib.util.find_spec("torch") is None:
+        raise RuntimeError("Backend 'pytorch' requires PyTorch. Install with: pip install torch")
+    import torch
+
+    train_scripts_dir = Path(__file__).resolve().parents[2] / "cmr-model-train/scripts"
+    if str(train_scripts_dir) not in sys.path:
+        sys.path.insert(0, str(train_scripts_dir))
+    from train_cmr_unet import CMRResUNet2D, center_crop_pad_2d, select_device
+
+    ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=True)
+    device = select_device("auto")
+    crop_xy = int(ckpt.get("crop_xy", 128))
+    model = CMRResUNet2D(
+        in_channels=int(ckpt.get("in_channels", 1)),
+        num_classes=int(ckpt.get("num_classes", 4)),
+        base_channels=int(ckpt.get("base_channels", 16)),
+    ).to(device)
+    model.load_state_dict(ckpt["state_dict"])
+    model.eval()
+
+    nx, ny, nz, nt = img_4d.shape
+    mask_4d = np.zeros((nx, ny, nz, nt), dtype=np.uint8)
+    lo, hi = float(np.percentile(img_4d, 0.5)), float(np.percentile(img_4d, 99.5))
+    normed = np.clip((img_4d - lo) / max(hi - lo, 1e-6), 0.0, 1.0).astype(np.float32)
+
+    sx0 = max(0, (nx - crop_xy) // 2)
+    sy0 = max(0, (ny - crop_xy) // 2)
+    dx0 = max(0, (crop_xy - nx) // 2)
+    dy0 = max(0, (crop_xy - ny) // 2)
+    w = min(nx, crop_xy)
+    h = min(ny, crop_xy)
+
+    with torch.no_grad():
+        for t in range(nt):
+            batch = np.stack([center_crop_pad_2d(normed[:, :, z, t], crop_xy) for z in range(nz)], axis=0)
+            tensor = torch.from_numpy(batch[:, np.newaxis, :, :]).to(device)
+            preds = torch.argmax(model(tensor), dim=1).cpu().numpy().astype(np.uint8)
+            for z in range(nz):
+                mask_4d[sx0 : sx0 + w, sy0 : sy0 + h, z, t] = preds[z, dx0 : dx0 + w, dy0 : dy0 + h]
+
+    return mask_4d
+
+
 def _run_onnx_backend(img_4d: np.ndarray, onnx_model: Path, crop_xy: int = 192) -> np.ndarray:
     """Run slice-wise 2D ONNX Runtime segmentation ((B, 1, H, W) -> (B, 4, H, W))."""
     if importlib.util.find_spec("onnxruntime") is None:
@@ -178,6 +224,7 @@ def run_segmentation(
     image_path: Path,
     output_path: Path,
     backend: str = "nnunet_acdc",
+    checkpoint: Path | None = None,
     onnx_model: Path | None = None,
     crop_xy: int = 192,
 ) -> dict[str, Any]:
@@ -191,6 +238,11 @@ def run_segmentation(
     if backend == "threshold_demo":
         mask_4d = _run_threshold_demo(img_data)
         warning = "DEMO_ONLY: threshold_demo is strictly for synthetic phantoms / CI QA, never clinical scans."
+    elif backend == "pytorch":
+        if checkpoint is None or not checkpoint.exists():
+            raise ValueError("--checkpoint path is required and must exist for backend='pytorch'.")
+        mask_4d = _run_pytorch_backend(img_data, checkpoint)
+        warning = None
     elif backend == "onnx":
         if onnx_model is None or not onnx_model.exists():
             raise ValueError("--onnx-model path is required and must exist for backend='onnx'.")
@@ -236,9 +288,10 @@ def main() -> int:
     parser.add_argument(
         "--backend",
         default="nnunet_acdc",
-        choices=["nnunet_acdc", "cinema", "onnx", "threshold_demo"],
+        choices=["pytorch", "nnunet_acdc", "cinema", "onnx", "threshold_demo"],
         help="Segmentation inference backend.",
     )
+    parser.add_argument("--checkpoint", type=Path, default=None, help="Path to .pt checkpoint (for --backend pytorch).")
     parser.add_argument("--onnx-model", type=Path, default=None, help="Path to .onnx model (for --backend onnx).")
     parser.add_argument("--crop-xy", type=int, default=192, help="In-plane crop size for ONNX backend (default 192).")
     args = parser.parse_args()
@@ -248,6 +301,7 @@ def main() -> int:
             args.image,
             args.output,
             backend=args.backend,
+            checkpoint=args.checkpoint,
             onnx_model=args.onnx_model,
             crop_xy=args.crop_xy,
         )

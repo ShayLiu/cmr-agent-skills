@@ -28,6 +28,7 @@ def test_skill_frontmatter_and_structure() -> None:
     expected_skills = [
         "cmr-dicom-qc",
         "cmr-cine-quant",
+        "cmr-lge-mapping",
         "cmr-model-eval",
         "cmr-model-train",
         "cmr-auto-seg",
@@ -289,3 +290,138 @@ def test_full_five_skill_pipeline(tmp_path: Path) -> None:
     gate = json.loads(gate_json.read_text(encoding="utf-8"))
     assert gate["gate_passed"] is True
     assert "ShayLiu/cmr-demo-model" in card_md.read_text(encoding="utf-8")
+
+
+def test_lge_mapping_and_optional_pytorch_loop(tmp_path: Path) -> None:
+    """Verify Skill 6 (cmr-lge-mapping) and real PyTorch ResUNet train -> infer loop when torch is installed."""
+    # 1. Skill 6: cmr-lge-mapping
+    lge_demo = tmp_path / "lge_demo"
+    _run(
+        SKILLS_DIR / "cmr-lge-mapping/scripts/generate_synthetic_lge_mapping.py",
+        ["--output-dir", str(lge_demo)],
+    )
+    lge_json = tmp_path / "lge_metrics.json"
+    lge_md = tmp_path / "lge_report.md"
+    lge_fig = tmp_path / "lge_scar_qc.png"
+    _run(
+        SKILLS_DIR / "cmr-lge-mapping/scripts/quantify_lge_scar.py",
+        [
+            "--lge",
+            str(lge_demo / "synthetic_lge_3d.nii.gz"),
+            "--mask",
+            str(lge_demo / "synthetic_lge_mask_3d.nii.gz"),
+            "--schema",
+            "auto",
+            "--primary-method",
+            "fwhm",
+            "--output-json",
+            str(lge_json),
+            "--output-md",
+            str(lge_md),
+            "--output-fig",
+            str(lge_fig),
+        ],
+    )
+    lge_res = json.loads(lge_json.read_text(encoding="utf-8"))
+    assert lge_res["primary_summary"]["total_infarct_pct_lv"] > 5.0
+    assert lge_res["primary_summary"]["mvo_ml"] > 0.0
+    assert len(lge_res["aha17_transmurality"]) == 17
+    assert lge_fig.stat().st_size > 10_000
+    assert lge_md.exists()
+
+    map_json = tmp_path / "mapping_metrics.json"
+    map_fig = tmp_path / "mapping_ecv_qc.png"
+    _run(
+        SKILLS_DIR / "cmr-lge-mapping/scripts/quantify_t1_t2_ecv.py",
+        [
+            "--mask",
+            str(lge_demo / "synthetic_lge_mask_3d.nii.gz"),
+            "--t1-native",
+            str(lge_demo / "synthetic_t1_native_3d.nii.gz"),
+            "--t1-post",
+            str(lge_demo / "synthetic_t1_post_3d.nii.gz"),
+            "--t2-map",
+            str(lge_demo / "synthetic_t2_3d.nii.gz"),
+            "--hct",
+            "0.42",
+            "--field-strength",
+            "1.5",
+            "--erode-px",
+            "1",
+            "--output-json",
+            str(map_json),
+            "--output-fig",
+            str(map_fig),
+        ],
+    )
+    mres = json.loads(map_json.read_text(encoding="utf-8"))
+    assert 900.0 <= mres["t1_native_ms"]["myo_eroded"]["median"] <= 1300.0
+    assert 40.0 <= mres["t2_ms"]["myo_eroded"]["median"] <= 70.0
+    assert 20.0 <= mres["ecv_pct"]["myo_eroded"]["median"] <= 45.0
+    assert map_fig.stat().st_size > 10_000
+
+    # 2. Real PyTorch 2D ResUNet training -> cmr-auto-seg --backend pytorch inference (when torch is installed)
+    import importlib.util
+
+    if importlib.util.find_spec("torch") is not None:
+        cine_demo = tmp_path / "cine_pt"
+        _run(
+            SKILLS_DIR / "cmr-cine-quant/scripts/generate_synthetic_cmr.py",
+            ["--output-dir", str(cine_demo), "--skip-dicom"],
+        )
+        manifest = tmp_path / "pt_manifest.csv"
+        with manifest.open("w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=["patient_id", "case_id", "image_path", "mask_path", "split", "fold"])
+            w.writeheader()
+            for i in range(2):
+                w.writerow(
+                    {
+                        "patient_id": f"P{i}",
+                        "case_id": f"c{i}",
+                        "image_path": str(cine_demo / "synthetic_sax_cine_4d.nii.gz"),
+                        "mask_path": str(cine_demo / "synthetic_sax_gt_acdc_4d.nii.gz"),
+                        "split": "trainval",
+                        "fold": i,
+                    }
+                )
+        run_dir = tmp_path / "pt_run"
+        _run(
+            SKILLS_DIR / "cmr-model-train/scripts/train_cmr_unet.py",
+            [
+                "--manifest",
+                str(manifest),
+                "--output-dir",
+                str(run_dir),
+                "--fold",
+                "0",
+                "--epochs",
+                "2",
+                "--batch-size",
+                "8",
+                "--crop-xy",
+                "128",
+                "--base-channels",
+                "8",
+                "--device",
+                "cpu",
+            ],
+        )
+        ckpt = run_dir / "best_cmr_unet.pt"
+        assert ckpt.exists()
+
+        pred_out = tmp_path / "pt_pred_4d.nii.gz"
+        _run(
+            SKILLS_DIR / "cmr-auto-seg/scripts/run_cmr_segmentation.py",
+            [
+                "--image",
+                str(cine_demo / "synthetic_sax_cine_4d.nii.gz"),
+                "--output",
+                str(pred_out),
+                "--backend",
+                "pytorch",
+                "--checkpoint",
+                str(ckpt),
+            ],
+        )
+        assert pred_out.exists()
+        assert nib.load(str(pred_out)).shape == (128, 128, 10, 20)

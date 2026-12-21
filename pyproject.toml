@@ -1,7 +1,7 @@
 [project]
 name = "cmr-agent-skills"
-version = "0.2.0"
-description = "Open-source Agent Skills (SKILL.md) for 4D Cardiac MRI (CMR) DICOM QC, automated segmentation, ventricular & AHA 17 quantification, model training orchestration, and benchmarking."
+version = "0.3.0"
+description = "Open-source Agent Skills (SKILL.md) for 4D Cardiac MRI (CMR) DICOM QC, automated segmentation, ventricular & AHA 17 quantification, LGE scar & T1/T2/ECV mapping, model training, and benchmarking."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"

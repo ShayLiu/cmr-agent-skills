@@ -40,6 +40,13 @@ python scripts/run_cmr_segmentation.py \
   --output /path/to/sax_mask_4d.nii.gz \
   --backend nnunet_acdc
 
+# Option B: Custom PyTorch CMRResUNet2D checkpoint trained via cmr-model-train
+python scripts/run_cmr_segmentation.py \
+  --image /path/to/sax_cine_4d.nii.gz \
+  --output /path/to/sax_mask_4d.nii.gz \
+  --backend pytorch \
+  --checkpoint /path/to/best_cmr_unet.pt
+
 # Option B: Lightweight CPU / Apple Silicon ONNX Runtime model
 python scripts/run_cmr_segmentation.py \
   --image /path/to/sax_cine_4d.nii.gz \

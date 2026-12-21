@@ -32,6 +32,7 @@ def run_end_to_end(
     output_dir: Path,
     backend: str = "nnunet_acdc",
     existing_mask: Path | None = None,
+    checkpoint: Path | None = None,
     onnx_model: Path | None = None,
     schema: str = "auto",
     height_cm: float | None = None,
@@ -80,6 +81,8 @@ def run_end_to_end(
             "--backend",
             backend,
         ]
+        if checkpoint is not None:
+            seg_args.extend(["--checkpoint", str(checkpoint)])
         if onnx_model is not None:
             seg_args.extend(["--onnx-model", str(onnx_model)])
         _run_py(SKILLS_ROOT / "cmr-auto-seg/scripts/run_cmr_segmentation.py", seg_args)
@@ -161,10 +164,11 @@ def main() -> int:
     parser.add_argument(
         "--backend",
         default="nnunet_acdc",
-        choices=["nnunet_acdc", "cinema", "onnx", "threshold_demo"],
+        choices=["pytorch", "nnunet_acdc", "cinema", "onnx", "threshold_demo"],
         help="Segmentation backend (ignored if --existing-mask is provided).",
     )
     parser.add_argument("--existing-mask", type=Path, default=None, help="Optional precomputed 4D NIfTI mask.")
+    parser.add_argument("--checkpoint", type=Path, default=None, help="Path to .pt checkpoint for --backend pytorch.")
     parser.add_argument("--onnx-model", type=Path, default=None, help="Path to .onnx model for --backend onnx.")
     parser.add_argument("--schema", default="auto", choices=["auto", "acdc", "mnms", "ukbb"])
     parser.add_argument("--height-cm", type=float, default=None)
@@ -178,6 +182,7 @@ def main() -> int:
             output_dir=args.output_dir,
             backend=args.backend,
             existing_mask=args.existing_mask,
+            checkpoint=args.checkpoint,
             onnx_model=args.onnx_model,
             schema=args.schema,
             height_cm=args.height_cm,
